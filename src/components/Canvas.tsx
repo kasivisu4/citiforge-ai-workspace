@@ -1,6 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
-import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
-import { TrendingUp, Shield, ArrowUpRight, ArrowDownRight, PieChart } from 'lucide-react';
+
 import { DashboardGenerator } from '@/components/DashboardGenerator';
 import { FixedSizeList as List } from 'react-window';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -138,6 +137,31 @@ const suggestedQueries = {
     title: 'Explore Templates',
     description: 'Browse ready-to-use models for popular financial products',
     color: 'bg-emerald-500/10 border-emerald-200/30'
+  }],
+  'data-analysis': [
+  {
+    icon: Database,
+    title: 'Show all tables',
+    description: 'List all tables and their structure in the connected database',
+    color: 'bg-blue-500/10 border-blue-200/30'
+  },
+  {
+    icon: Activity,
+    title: 'Best atmospheric conditions',
+    description: 'Find observatories with the lowest atmospheric interference',
+    color: 'bg-emerald-500/10 border-emerald-200/30'
+  },
+  {
+    icon: BarChart3,
+    title: 'Signal anomaly distribution',
+    description: 'Aggregate signals with high anomaly scores grouped by type',
+    color: 'bg-amber-500/10 border-amber-200/30'
+  },
+  {
+    icon: Search,
+    title: 'Top signals by strength',
+    description: 'Find the top 10 strongest signals ordered by signal strength',
+    color: 'bg-purple-500/10 border-purple-200/30'
   }]
 
 };
@@ -964,6 +988,17 @@ function generateMockHITLResponse(userInput: string): AgentResponse {
   };
 }
 
+function convertInterruptToHITL(interrupt: Record<string, any>): StoreHITLResponse {
+  // Only the 'ask' tool triggers HITL interrupts (for clarifying ambiguous queries).
+  return {
+    type: (interrupt.hitl_type as 'binary' | 'options' | 'form') || 'binary',
+    title: 'Clarification Needed',
+    message: String(interrupt.question || ''),
+    options: (interrupt.hitl_options as StoreHITLResponse['options']) || undefined,
+    fields: (interrupt.hitl_fields as StoreHITLResponse['fields']) || undefined,
+  };
+}
+
 export function Canvas() {
   const { activeAgent, setPresetModalOpen, chatMode, setChatMode, messages, addMessage, updateMessage, chatInput, setChatInput, currentSessionId, addSession, startSession, setCurrentSession } = useAppStore();
   const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
@@ -978,6 +1013,8 @@ export function Canvas() {
   const [feedQueries, setFeedQueries] = useState<StreamSuggestedQuery[]>([]);
   const mentionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const atSuggestions = ['@productName', '@managerId', '@launchDate', '@status'];
+  const pendingInterruptRef = useRef<Record<string, any> | null>(null);
+  const daStreamRef = useRef<((id: string, body: object) => (() => void) | null) | null>(null);
 
   const clearAttachment = () => setAttachmentFile(null);
 
@@ -1257,10 +1294,151 @@ export function Canvas() {
       }
     };
 
-    const cancel = streamFromServer(inputText, agentId);
-    if (!cancel) {
-      // fallback to local simulator
-      simulateStreamingResponse(inputText, agentId, sendChunk, finalize);
+    const streamFromDataAnalysisServer = (id: string, reqBody: object): (() => void) | null => {
+      try {
+        const controller = new AbortController();
+        let shownThinking = false;
+        let pendingHitl: StoreHITLResponse | null = null;
+
+        const DA_TOOL_LABELS: Record<string, string> = {
+          get_schema: 'Reading database schema',
+          execute: 'Executing SQL',
+          get_all_column_meanings: 'Reading column definitions',
+          get_column_meaning: 'Looking up column meaning',
+          get_all_external_knowledge_names: 'Scanning knowledge base',
+          get_knowledge_definition: 'Retrieving knowledge',
+          get_all_knowledge_definitions: 'Loading knowledge base',
+          ask: 'Preparing a question for you',
+          submit: 'Finalising SQL',
+        };
+
+        fetch('http://localhost:4555/data-analysis/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(reqBody),
+          signal: controller.signal,
+        })
+          .then(async (res) => {
+            if (!res.ok) throw new Error('Data analysis stream failed');
+            const reader = res.body?.getReader();
+            if (!reader) throw new Error('No readable stream');
+
+            const decoder = new TextDecoder();
+            let buffer = '';
+
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() || '';
+
+              for (const line of lines) {
+                if (!line.trim()) continue;
+                try {
+                  const chunk = JSON.parse(line) as Record<string, any>;
+                  const renderType = String(chunk.render_type ?? '');
+
+                  if (renderType === 'message') {
+                    const content = String(chunk.content || '');
+                    const toolCalls = chunk.tool_calls as Array<{ name: string }> | undefined;
+                    if (chunk.node === 'agent') {
+                      if (content) {
+                        sendChunk(id, { render_type: 'text', message: content });
+                        shownThinking = true;
+                      } else if (toolCalls?.length && !shownThinking) {
+                        const toolName = toolCalls[0]?.name || '';
+                        const label = DA_TOOL_LABELS[toolName] ?? 'Processing';
+                        sendChunk(id, { render_type: 'text', message: `${label}...\n` });
+                        shownThinking = true;
+                      }
+                    }
+                    // skip tools node messages (verbose DB output)
+                  } else if (renderType === 'thinking') {
+                    // Reasoning model exposed thinking-but-not-acting output.
+                    // Show the first snippet so the user sees *something*.
+                    if (!shownThinking) {
+                      const snippet = String(chunk.content || '').slice(0, 300);
+                      if (snippet) {
+                        sendChunk(id, {
+                          render_type: 'text',
+                          message: `> *Thinking: ${snippet}${snippet.length >= 300 ? '...' : ''}*\n`,
+                        });
+                        shownThinking = true;
+                      }
+                    }
+                  } else if (renderType === 'hitl_interrupt') {
+                    const interrupt = (chunk.interrupts as any[])?.[0];
+                    if (interrupt) {
+                      pendingInterruptRef.current = interrupt;
+                      pendingHitl = convertInterruptToHITL(interrupt);
+                    }
+                  } else if (renderType === 'results') {
+                    const sql = String(chunk.sql || '');
+                    const data = chunk.data as string | undefined;
+                    const error = chunk.error as string | undefined;
+                    if (error) {
+                      sendChunk(id, {
+                        render_type: 'text',
+                        message: `\n**SQL:** \`\`\`sql\n${sql}\n\`\`\`\n\n**Error:** ${error}`,
+                      });
+                    } else if (data) {
+                      sendChunk(id, {
+                        render_type: 'text',
+                        message: `\n**SQL:**\n\`\`\`sql\n${sql}\n\`\`\`\n\n**Results:**\n\`\`\`\n${data}\n\`\`\``,
+                      });
+                    }
+                    shownThinking = true;
+                  } else if (renderType === 'done') {
+                    // Results are already shown by the 'results' event above.
+                    // Nothing extra to render here.
+                  } else if (renderType === 'error') {
+                    sendChunk(id, {
+                      render_type: 'text',
+                      message: `\nError: ${String(chunk.message ?? 'Unknown error')}`,
+                    });
+                  }
+                } catch (e) {
+                  console.error('Failed to parse data analysis chunk', e);
+                }
+              }
+            }
+
+            const currentContent = useAppStore.getState().messages.find((m) => m.id === id)?.content || '';
+            if (!currentContent.trim() && !pendingHitl) {
+              sendChunk(id, {
+                render_type: 'text',
+                message: 'The agent could not produce a response. Please try rephrasing your question.',
+              });
+            }
+            finalize(id, '', pendingHitl ? { hitl: pendingHitl } : undefined);
+          })
+          .catch((err) => {
+            if (err.name !== 'AbortError') {
+              finalize(id, 'Failed to connect to the data analysis agent.', {});
+            }
+          });
+
+        return () => controller.abort();
+      } catch {
+        return null;
+      }
+    };
+
+    daStreamRef.current = streamFromDataAnalysisServer;
+
+    if (activeAgent === 'data-analysis') {
+      const cancel = streamFromDataAnalysisServer(agentId, {
+        message: inputText,
+        thread_id: sessionId || 'default',
+      });
+      if (!cancel) finalize(agentId, 'Failed to connect to the data analysis agent.', {});
+    } else {
+      const cancel = streamFromServer(inputText, agentId);
+      if (!cancel) {
+        // fallback to local simulator
+        simulateStreamingResponse(inputText, agentId, sendChunk, finalize);
+      }
     }
   };
 
@@ -1272,6 +1450,36 @@ export function Canvas() {
   };
 
   const handleHITLAction = async (actionId: string, messageId?: string, payload?: Record<string, unknown>) => {
+    // Data analysis HITL resume – send hitl_resume to the agent graph
+    if (activeAgent === 'data-analysis' && pendingInterruptRef.current && daStreamRef.current) {
+      const interrupt = pendingInterruptRef.current;
+      let hitlResume: Record<string, unknown>;
+
+      // Only 'ask' triggers HITL – pass form fields or the selected option
+      const hasFields = payload && Object.keys(payload).length > 0;
+      hitlResume = hasFields ? { fields: payload } : { selected: actionId, answer: actionId };
+
+      pendingInterruptRef.current = null;
+
+      const resumeId = crypto.randomUUID();
+      setIsTyping(true);
+      addMessage({
+        id: resumeId,
+        role: 'agent',
+        content: '',
+        timestamp: new Date(),
+        mode: chatMode,
+        contentType: 'text',
+        sessionId: currentSessionId || undefined,
+      });
+
+      daStreamRef.current(resumeId, {
+        thread_id: currentSessionId || 'default',
+        hitl_resume: hitlResume,
+      });
+      return;
+    }
+
     const STREAM_BASE = 'http://localhost:4555';
 
     try {
@@ -1451,144 +1659,30 @@ export function Canvas() {
             </motion.div>
             }
 
-          {!messages.some((m) => m.sessionId === currentSessionId) && activeAgent && activeAgent !== 'data-modeler' && (activeAgent as string) !== 'dashboard-generator' &&
+          {!messages.some((m) => m.sessionId === currentSessionId) && suggestionsShown && activeAgent === 'data-analysis' &&
             <motion.div
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -20 }}
-              className="space-y-6"
-            >
+              className="space-y-4">
+
               <div>
-                <h2 className="text-2xl font-bold text-foreground">
-                  {activeAgent === 'data-analysis' ? 'Data Analysis Engine' : activeAgent === 'documentation' ? 'Documentation Suite' : 'Templates Gallery'}
-                </h2>
-                <p className="text-sm text-muted-foreground mt-1">
-                  {activeAgent === 'data-analysis' ? 'Portfolio risk & transaction intelligence' : activeAgent === 'documentation' ? 'Auto-generate audit-ready documentation' : 'Browse and import ready-made templates'}
-                </p>
+                <h2 className="text-2xl font-bold text-gray-900 mb-2">Data Analysis</h2>
+                <p className="text-sm text-gray-600">Query and explore your database with natural language – the agent writes and validates the SQL for you</p>
               </div>
 
-              {/* Stats row */}
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
-                {[
-                  { title: 'Total Assets', value: '$2.4T', change: '+12.3% YoY', positive: true, icon: TrendingUp },
-                  { title: 'Risk Score', value: '72/100', change: '-3.2 pts', positive: false, icon: Shield },
-                  { title: 'Active Models', value: '1,247', change: '+89 this week', positive: true, icon: Activity },
-                  { title: 'Compliance', value: '99.7%', change: '+0.2%', positive: true, icon: BarChart3 },
-                ].map((stat) => (
-                  <motion.div key={stat.title} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="citi-card p-5">
-                    <div className="flex items-start justify-between">
-                      <div>
-                        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{stat.title}</p>
-                        <p className="text-2xl font-bold text-foreground mt-1">{stat.value}</p>
-                        <div className={`flex items-center gap-1 mt-1 text-xs font-medium ${stat.positive ? 'text-emerald-600' : 'text-destructive'}`}>
-                          {stat.positive ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
-                          {stat.change}
-                        </div>
-                      </div>
-                      <div className="w-10 h-10 rounded-xl bg-secondary/10 flex items-center justify-center">
-                        <stat.icon size={18} className="text-secondary" />
-                      </div>
-                    </div>
-                  </motion.div>
-                ))}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-6">
+                {suggestedQueries['data-analysis'].map((query) =>
+                <SuggestedQueryCard
+                  key={query.title}
+                  card={query}
+                  onSelect={handleQuerySelect} />
+                )}
               </div>
-
-              {/* Charts */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }} className="citi-card p-5 lg:col-span-2">
-                  <div className="flex items-center justify-between mb-4">
-                    <div>
-                      <h3 className="text-sm font-semibold text-foreground">Portfolio Performance</h3>
-                      <p className="text-xs text-muted-foreground mt-0.5">7-month trend analysis</p>
-                    </div>
-                    <PieChart size={16} className="text-muted-foreground" />
-                  </div>
-                  <ResponsiveContainer width="100%" height={240}>
-                    <AreaChart data={[
-                      { name: 'Jan', value: 4200, prev: 3800 },
-                      { name: 'Feb', value: 4800, prev: 4100 },
-                      { name: 'Mar', value: 4600, prev: 4300 },
-                      { name: 'Apr', value: 5200, prev: 4500 },
-                      { name: 'May', value: 5800, prev: 4800 },
-                      { name: 'Jun', value: 6100, prev: 5200 },
-                      { name: 'Jul', value: 5900, prev: 5500 },
-                    ]}>
-                      <defs>
-                        <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="hsl(195, 100%, 47%)" stopOpacity={0.3} />
-                          <stop offset="100%" stopColor="hsl(195, 100%, 47%)" stopOpacity={0} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid strokeDasharray="3 3" stroke="hsl(210, 20%, 92%)" />
-                      <XAxis dataKey="name" tick={{ fontSize: 11, fill: 'hsl(210, 10%, 50%)' }} />
-                      <YAxis tick={{ fontSize: 11, fill: 'hsl(210, 10%, 50%)' }} />
-                      <RechartsTooltip contentStyle={{ background: 'hsl(0, 0%, 100%)', border: '1px solid hsl(210, 20%, 90%)', borderRadius: '12px', fontSize: '12px', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }} />
-                      <Area type="monotone" dataKey="prev" stroke="hsl(210, 20%, 80%)" fill="transparent" strokeDasharray="4 4" strokeWidth={1.5} />
-                      <Area type="monotone" dataKey="value" stroke="hsl(195, 100%, 47%)" fill="url(#colorValue)" strokeWidth={2} />
-                    </AreaChart>
-                  </ResponsiveContainer>
-                </motion.div>
-
-                <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }} className="citi-card p-5">
-                  <div className="mb-4">
-                    <h3 className="text-sm font-semibold text-foreground">Asset Allocation</h3>
-                    <p className="text-xs text-muted-foreground mt-0.5">Current distribution</p>
-                  </div>
-                  <ResponsiveContainer width="100%" height={240}>
-                    <BarChart data={[
-                      { name: 'Equities', value: 42 },
-                      { name: 'Fixed Inc', value: 28 },
-                      { name: 'Commodities', value: 15 },
-                      { name: 'FX', value: 10 },
-                      { name: 'Alt', value: 5 },
-                    ]} layout="vertical">
-                      <CartesianGrid strokeDasharray="3 3" stroke="hsl(210, 20%, 92%)" horizontal={false} />
-                      <XAxis type="number" tick={{ fontSize: 11, fill: 'hsl(210, 10%, 50%)' }} />
-                      <YAxis dataKey="name" type="category" tick={{ fontSize: 11, fill: 'hsl(210, 10%, 50%)' }} width={70} />
-                      <RechartsTooltip contentStyle={{ background: 'hsl(0, 0%, 100%)', border: '1px solid hsl(210, 20%, 90%)', borderRadius: '12px', fontSize: '12px' }} />
-                      <Bar dataKey="value" fill="hsl(207, 100%, 22%)" radius={[0, 6, 6, 0]} barSize={20} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </motion.div>
-              </div>
-
-              {/* Recent Activity */}
-              <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3 }} className="citi-card p-5">
-                <h3 className="text-sm font-semibold text-foreground mb-4">Recent Activity</h3>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-border">
-                        <th className="text-left py-2 text-xs font-medium text-muted-foreground uppercase tracking-wide">Action</th>
-                        <th className="text-left py-2 text-xs font-medium text-muted-foreground uppercase tracking-wide">Agent</th>
-                        <th className="text-left py-2 text-xs font-medium text-muted-foreground uppercase tracking-wide">Status</th>
-                        <th className="text-right py-2 text-xs font-medium text-muted-foreground uppercase tracking-wide">Time</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {[
-                        { action: 'KYC screening model updated', agent: 'Data Analysis', status: 'Complete', time: '2m ago' },
-                        { action: 'Loan portfolio heatmap generated', agent: 'Data Modeler', status: 'Complete', time: '8m ago' },
-                        { action: 'Basel III report draft', agent: 'Documentation', status: 'In Review', time: '14m ago' },
-                        { action: 'SWIFT message template imported', agent: 'Templates', status: 'Complete', time: '22m ago' },
-                      ].map((row, i) => (
-                        <tr key={i} className="border-b border-border/50 last:border-0">
-                          <td className="py-3 font-medium text-foreground">{row.action}</td>
-                          <td className="py-3 text-muted-foreground">{row.agent}</td>
-                          <td className="py-3">
-                            <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium ${row.status === 'Complete' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
-                              {row.status}
-                            </span>
-                          </td>
-                          <td className="py-3 text-right text-muted-foreground text-xs">{row.time}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </motion.div>
             </motion.div>
             }
+
+
 
           {sessionMessages.map((msg, idx) =>
             <motion.div
@@ -1727,18 +1821,18 @@ export function Canvas() {
                       <motion.button
                         whileHover={{ scale: 1.02 }}
                         whileTap={{ scale: 0.98 }}
-                        onClick={() => handleHITLAction('approve', pendingHitl.id)}
+                        onClick={() => handleHITLAction('yes', pendingHitl.id)}
                         className="flex-1 px-4 py-2.5 rounded-lg font-medium text-xs bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm transition-all flex items-center justify-center gap-1.5"
                       >
-                        <Check size={14} /> Approve
+                        <Check size={14} /> Yes
                       </motion.button>
                       <motion.button
                         whileHover={{ scale: 1.02 }}
                         whileTap={{ scale: 0.98 }}
-                        onClick={() => handleHITLAction('reject', pendingHitl.id)}
+                        onClick={() => handleHITLAction('no', pendingHitl.id)}
                         className="flex-1 px-4 py-2.5 rounded-lg font-medium text-xs bg-muted text-foreground hover:bg-muted/80 border border-border transition-all flex items-center justify-center gap-1.5"
                       >
-                        <X size={14} /> Reject
+                        <X size={14} /> No
                       </motion.button>
                     </div>
                   )}
