@@ -28,6 +28,7 @@ from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
 from server.db.base import DBClient
+from server.lib.vectorstore import SchemaVectorStore
 from server.models.data_analysis import HITLFieldInput, HITLOptionInput
 
 
@@ -87,6 +88,7 @@ class DBToolContext:
     _schema: Optional[str] = None
     _column_meanings: Optional[Dict[str, str]] = None
     _kb: Optional[List[Dict[str, Any]]] = None
+    _vector_store: Optional[SchemaVectorStore] = None
 
     def schema(self) -> str:
         if self._schema is None:
@@ -108,6 +110,16 @@ class DBToolContext:
                 if line.strip()
             ]
         return self._kb
+
+    def vector_store(self) -> SchemaVectorStore:
+        """Lazily build and cache the vector store from column meanings, KB, and schema."""
+        if self._vector_store is None:
+            self._vector_store = SchemaVectorStore(
+                column_meanings=self.column_meanings(),
+                kb=self.kb(),
+                schema_text=self.schema(),
+            )
+        return self._vector_store
 
 
 def _get_ctx(config: RunnableConfig) -> DBToolContext:
@@ -203,14 +215,56 @@ class ExecuteArgs(BaseModel):
     )
 
 
+class SearchColumnMeaningsArgs(BaseModel):
+    query: str = Field(
+        ...,
+        description="Natural-language description of the columns you are looking for.",
+    )
+    top_k: int = Field(
+        10,
+        ge=1,
+        le=50,
+        description="Maximum number of column-meaning results to return (default 10).",
+    )
+
+
 class GetColumnMeaningArgs(BaseModel):
     table_name: str = Field(..., description="Name of the table that owns the column.")
     column_name: str = Field(..., description="Name of the column to look up.")
 
 
+class SearchKnowledgeArgs(BaseModel):
+    query: str = Field(
+        ...,
+        description="Natural-language description of the concept or formula you need.",
+    )
+    top_k: int = Field(
+        5,
+        ge=1,
+        le=30,
+        description="Maximum number of knowledge results to return (default 5).",
+    )
+
+
 class GetKnowledgeDefinitionArgs(BaseModel):
     knowledge_name: str = Field(
         ..., description="Name of the external knowledge item to retrieve."
+    )
+
+
+class LinkSchemasArgs(BaseModel):
+    query: str = Field(
+        ...,
+        description="The user's natural-language question to find relevant tables for.",
+    )
+    distance_threshold: float = Field(
+        0.08,
+        ge=0.01,
+        le=1.0,
+        description=(
+            "Agglomerative clustering distance threshold that controls how broadly "
+            "the top cluster is defined. Lower = tighter (fewer tables). Default 0.08."
+        ),
     )
 
 
@@ -240,18 +294,21 @@ def get_schema(config: RunnableConfig) -> str:
     return _get_ctx(config).schema()
 
 
-@tool
-def get_all_column_meanings(config: RunnableConfig) -> str:
+@tool(args_schema=SearchColumnMeaningsArgs)
+def search_column_meanings(query: str, top_k: int, config: RunnableConfig) -> str:
     """
-    Return the meaning of every column in the database.
+    Semantically search column meanings using a natural-language query.
 
-    Returns a long context — use sparingly and prefer get_column_meaning()
-    when you only need a specific column.
-    Patience cost: 1.
+    Returns the top-k most relevant column descriptions ranked by similarity.
+    Prefer this over get_column_meaning() when you are not sure of the exact
+    table/column name, or when you need to discover relevant columns.
+    Patience cost: 0.5.
     """
-    meanings = _get_ctx(config).column_meanings()
-    lines = [f"{key}: {value}" for key, value in meanings.items()]
-    return "\n".join(lines) if lines else "(no column meanings available)"
+    results = _get_ctx(config).vector_store().search_column_meanings(query, top_k)
+    if not results:
+        return "(no column meanings available)"
+    lines = [doc for _meta, doc in results]
+    return "\n".join(lines)
 
 
 @tool(args_schema=GetColumnMeaningArgs)
@@ -313,23 +370,56 @@ def get_knowledge_definition(knowledge_name: str, config: RunnableConfig) -> str
     return f"No knowledge definition found for '{knowledge_name}'."
 
 
-@tool
-def get_all_knowledge_definitions(config: RunnableConfig) -> str:
+@tool(args_schema=SearchKnowledgeArgs)
+def search_knowledge(query: str, top_k: int, config: RunnableConfig) -> str:
     """
-    Return all external knowledge names together with their full definitions.
+    Semantically search the knowledge base using a natural-language query.
 
-    Returns a long context — use only when you need the complete picture and
-    cannot determine which specific definitions are relevant.
-    Patience cost: 1.
+    Returns the top-k most relevant knowledge entries (name, type, description,
+    definition) ranked by similarity.  Prefer this over get_knowledge_definition()
+    when you are not sure of the exact knowledge name, or when you need to
+    discover relevant domain concepts and formulas.
+    Patience cost: 0.5.
     """
-    kb = _get_ctx(config).kb()
-    sections = []
-    for entry in kb:
-        name = entry.get("knowledge", "(unnamed)")
-        desc = entry.get("description", "")
-        defn = entry.get("definition", "")
-        sections.append(f"### {name}\n{desc}\nDefinition: {defn}")
-    return "\n\n".join(sections) if sections else "(no knowledge base available)"
+    results = _get_ctx(config).vector_store().search_knowledge(query, top_k)
+    if not results:
+        return "(no knowledge base available)"
+    sections = [
+        f"### {e['knowledge']} [{e['type']}]\n"
+        f"{e['description']}\n"
+        f"Definition: {e['definition']}"
+        for e in results
+    ]
+    return "\n\n".join(sections)
+
+
+@tool(args_schema=LinkSchemasArgs)
+def link_schemas(query: str, distance_threshold: float, config: RunnableConfig) -> str:
+    """
+    Select the most relevant database tables for a natural-language query.
+
+    Uses a 7-step pipeline:
+      1. All table DDLs are pre-embedded in the persistent vector store.
+      2. The query is embedded with hybrid augmentation (semantic + keyword overlap).
+      3. Cosine similarity is computed against ALL table embeddings.
+      4. Similarities are converted to distances D = 1 - S.
+      5. AgglomerativeClustering (ward linkage) auto-clusters by score gaps.
+      6. Tables separate into compact clusters.
+      7. The top cluster (highest mean similarity) is returned.
+
+    Returns the DDL for each selected table formatted for direct LLM consumption.
+    Call this BEFORE writing SQL to feed the LLM only the relevant schemas.
+    Patience cost: 0.5.
+    """
+    results = _get_ctx(config).vector_store().link_schemas(query, distance_threshold)
+    if not results:
+        return "(no schemas found)"
+    parts = [
+        f"-- {r['table']}  (similarity={r['similarity']:.3f}, cluster={r['cluster']})\n"
+        f"{r['ddl']}"
+        for r in results
+    ]
+    return "\n\n".join(parts)
 
 
 # ── Tool registries ───────────────────────────────────────────────────────────
@@ -341,11 +431,12 @@ HITL_TOOLS = [ask]
 DB_TOOLS = [
     execute,
     get_schema,
-    get_all_column_meanings,
+    link_schemas,
+    search_column_meanings,
     get_column_meaning,
     get_all_external_knowledge_names,
+    search_knowledge,
     get_knowledge_definition,
-    get_all_knowledge_definitions,
 ]
 
 ALL_TOOLS = DB_TOOLS + HITL_TOOLS + [submit]
